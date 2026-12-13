@@ -426,6 +426,7 @@ body textarea:focus-visible, body a[href]:focus-visible, body [tabindex]:focus-v
     <div class="s-row">
       <label class="s-label">Provider</label>
       <select class="s-select" id="s-provider" onchange="onProviderChange()">
+        <option value="githubcopilot">GitHub Copilot</option>
         <option value="openai">OpenAI</option>
         <option value="gemini">Google Gemini</option>
         <option value="openrouter">OpenRouter</option>
@@ -436,9 +437,16 @@ body textarea:focus-visible, body a[href]:focus-visible, body [tabindex]:focus-v
       </select>
     </div>
     <div class="s-row" id="s-apikey-row">
-      <label class="s-label">API Key</label>
+      <label class="s-label" id="s-apikey-label">API Key</label>
       <input class="s-input" type="password" id="s-apikey" placeholder="Enter your API key..." autocomplete="off"/>
       <span class="s-keyhelp-link" id="s-keyhelp-link" onclick="openKeyHelp()">How do I get an API key?</span>
+    </div>
+    <div class="s-row" id="s-copilot-setup-row" style="display:none">
+      <label class="s-label">GitHub Copilot</label>
+      <div>
+        <div class="s-hint">Use a fine-grained GitHub token with Copilot Requests permission, or use your existing CLI sign-in.</div>
+        <span class="s-keyhelp-link" onclick="openKeyHelp()">How to set up GitHub Copilot?</span>
+      </div>
     </div>
     <div class="s-row">
       <label class="s-label">Model</label>
@@ -727,6 +735,7 @@ function sendToPython(action, data) {
 
 // ── Model lists ───────────────────────────────────────────────────────────────
 var MODELS = {
+  githubcopilot: ['auto'],
   deepseek:   ['deepseek-flash','deepseek-v4-pro'],
   openai:     ['gpt-5.4-mini','gpt-5.5','gpt-5.4','gpt-4o-mini','gpt-4o'],
   gemini:     ['gemini-3.6-flash','gemini-3.5-flash','gemini-3.5-flash-lite','gemini-3.1-pro-preview','gemini-2.5-flash'],
@@ -1241,6 +1250,18 @@ function addCustomChip() {
 
 // ── API-key help (per-provider, written for non-technical users) ─────────────
 var KEY_HELP = {
+  githubcopilot: {
+    name: 'GitHub Copilot',
+    intro: 'Create a fine-grained personal access token with Copilot Requests permission, then paste it here. Or leave it blank to use a signed-in Copilot CLI.',
+    steps: [
+      'Create a fine-grained token for your personal GitHub account and grant the Copilot Requests permission.',
+      'Paste the token in the GitHub Token field and save. No repository permissions are needed.',
+      'Requests are sent through the official GitHub Copilot CLI and use your Copilot plan allowance.'
+    ],
+    note: 'The token is stored in your local Anki profile. Keep it private; Copilot requests may incur overage charges.',
+    url: 'https://github.com/settings/personal-access-tokens/new',
+    urlLabel: 'Create a fine-grained token'
+  },
   deepseek: {
     name: 'DeepSeek',
     intro: 'Create a DeepSeek API key in the DeepSeek Platform.',
@@ -1328,7 +1349,9 @@ function openKeyHelp() {
   var prov = document.getElementById('s-provider').value;
   var h = KEY_HELP[prov];
   if (!h) return;
-  document.getElementById('kh-title').textContent = tr('Get a {provider} API Key').replace('{provider}', h.name);
+  document.getElementById('kh-title').textContent = prov === 'githubcopilot'
+    ? tr('Set up {provider}').replace('{provider}', h.name)
+    : tr('Get a {provider} API Key').replace('{provider}', h.name);
   document.getElementById('kh-intro').textContent = tr(h.intro);
   var stepsEl = document.getElementById('kh-steps');
   stepsEl.innerHTML = '';
@@ -1363,17 +1386,24 @@ function onProviderChange(resetModel) {
   var prov     = document.getElementById('s-provider').value;
   var isOllama = prov === 'ollama';
   var isLlama  = prov === 'llamaserver';
-  // Local providers don't require an API key; llama.cpp may use an optional one.
+  var isCopilot = prov === 'githubcopilot';
+  // Ollama and Copilot CLI need no API key; llama.cpp may use an optional one.
   document.getElementById('s-apikey-row').style.display    = isOllama ? 'none' : '';
+  document.getElementById('s-copilot-setup-row').style.display = isCopilot ? '' : 'none';
   document.getElementById('s-ollama-ep-row').style.display = isOllama ? '' : 'none';
   document.getElementById('s-ollama-row').style.display    = isOllama ? '' : 'none';
   document.getElementById('s-llama-ep-row').style.display  = isLlama  ? '' : 'none';
   document.getElementById('s-llama-row').style.display     = isLlama  ? '' : 'none';
   var apikey = document.getElementById('s-apikey');
-  apikey.placeholder = isLlama ? tr('Optional — only if server uses --api-key')
-                               : tr('Enter your API key...');
+  document.getElementById('s-apikey-label').textContent = isCopilot
+    ? tr('GitHub Token (optional)')
+    : tr('API Key');
+  apikey.placeholder = isCopilot
+    ? tr('Fine-grained GitHub token with Copilot Requests permission')
+    : (isLlama ? tr('Optional — only if server uses --api-key') : tr('Enter your API key...'));
   var khl = document.getElementById('s-keyhelp-link');
-  if (khl) khl.textContent = isLlama ? tr('Do I need an API key?') : tr('How do I get an API key?');
+  if (khl) khl.textContent = isCopilot ? tr('How do I create a Copilot token?')
+    : (isLlama ? tr('Do I need an API key?') : tr('How do I get an API key?'));
   var inp = document.getElementById('s-model');
   var dl  = document.getElementById('s-model-list');
   dl.innerHTML = '';
@@ -1454,7 +1484,8 @@ function saveSettings() {
   console.log('AI Assistant: save_settings provider=' + data.provider + ' model=' + data.model);
   sendToPython('save_settings', data);
   var banner    = document.getElementById('setup-banner');
-  var configured = (data.provider === 'ollama') || (data.provider === 'llamaserver') || !!data.apiKey;
+  var configured = (data.provider === 'ollama') || (data.provider === 'llamaserver') ||
+                   (data.provider === 'githubcopilot') || !!data.apiKey;
   if (configured) {
     banner.style.display = 'none';
     delete banner.dataset.showOnActive;
@@ -1472,7 +1503,7 @@ function saveSettings() {
 function updateModelLabel() {
   var p = document.getElementById('s-provider').value;
   var m = document.getElementById('s-model').value || '';
-  var names = {openai:'OpenAI',gemini:'Gemini',openrouter:'OpenRouter',deepseek:'DeepSeek',anthropic:'Anthropic',ollama:'Ollama',llamaserver:'llama.cpp'};
+  var names = {githubcopilot:'GitHub Copilot',openai:'OpenAI',gemini:'Gemini',openrouter:'OpenRouter',deepseek:'DeepSeek',anthropic:'Anthropic',ollama:'Ollama',llamaserver:'llama.cpp'};
   var mn = m.split('/').pop();
   document.getElementById('model-label').textContent = (names[p] || p) + (mn ? ' · ' + mn : '');
 }

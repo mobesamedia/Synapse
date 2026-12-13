@@ -34,8 +34,8 @@ gamification—without leaving Anki.
 Additional features include:
 
 - A configurable launcher sidebar with keyboard shortcuts
-- An optional AI assistant supporting OpenAI, Gemini, Anthropic, OpenRouter, DeepSeek,
-  Ollama, and llama.cpp-compatible servers
+- An optional AI assistant supporting GitHub Copilot, OpenAI, Gemini, Anthropic,
+  OpenRouter, DeepSeek, Ollama, and llama.cpp-compatible servers
 - A redesigned music player with local audio and optional SoundCloud support
 - Light and dark modes, multiple color themes, and multilingual interface text
 - Full-screen workspaces for Notebook, Mind Map, and Website Viewer
@@ -78,6 +78,12 @@ Synapse is primarily a local desktop add-on. After you accept the onboarding
 privacy notice, it sends selected setup categories and version information once
 to the developer's Supabase database. It does not include card content,
 learning statistics, names, email addresses, credentials, or device identifiers.
+
+To use GitHub Copilot in the AI Assistant, install the official GitHub Copilot
+CLI and provide a fine-grained GitHub token with the **Copilot Requests**
+permission, or use an existing CLI sign-in. Synapse passes the token to that
+local CLI without saving it in collection sync data. The CLI must be installed
+and available on `PATH`.
 
 Online features connect only when required or used. AI requests go directly to
 the provider you select, and API keys are stored locally in the current Anki

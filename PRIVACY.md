@@ -21,7 +21,9 @@ add-on with several optional online tools.
 - **AI Assistant:** sends the prompt and conversation needed for the request to
   the provider selected by the user. If card context is enabled, visible card
   text is included. Providers have their own privacy policies. Ollama and
-  llama.cpp can be used locally.
+  llama.cpp can be used locally. GitHub Copilot requests use the official
+  Copilot CLI and the user's existing sign-in; the CLI may retain session data
+  according to its own behavior and settings.
 - **Website sidebar:** loads websites selected by the user. “Search in Sidebar”
   sends the selected search phrase to Google after the user chooses the action.
 - **SoundCloud:** loads SoundCloud's player, media, cookies, and artwork when
@@ -35,7 +37,9 @@ add-on with several optional online tools.
   cookies, AI keys, notebook data, mind maps, and imported music files are
   profile-local under the Anki profile directory.
 - AI keys are stored in `SynapsePro_Data/ai_secrets.json` with user-only file
-  permissions where the operating system supports them.
+  permissions where the operating system supports them. A GitHub fine-grained
+  token entered for Copilot is stored there too and passed to the local Copilot
+  CLI as `COPILOT_GITHUB_TOKEN`.
 - Gamification, deadlines, music preferences, and non-secret AI preferences use
   Anki collection configuration and may be included in Anki sync and backups.
 - A migration removes API keys and website history from the older

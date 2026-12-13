@@ -3,7 +3,7 @@
 SynapsePro – AI Assistant Sidebar (v2)
 ======================================
 Local HTML chat UI. No remote website dependency.
-Providers: OpenAI · Google Gemini · OpenRouter · Anthropic Claude · Ollama (local)
+Providers: GitHub Copilot · OpenAI · Google Gemini · OpenRouter · Anthropic Claude · Ollama (local)
 
 Bridge: JS → Python via console.log("PYCALL:action:json")
         Python → JS via page.runJavaScript(...)
@@ -13,7 +13,10 @@ import json
 import html
 import os
 import re
+import shutil
 import socket
+import subprocess
+import tempfile
 import threading
 import traceback
 import urllib.error
@@ -138,6 +141,7 @@ CK_KEY_GEMINI = _PFX + "key_gemini"
 CK_KEY_OR     = _PFX + "key_openrouter"
 CK_KEY_ANTH   = _PFX + "key_anthropic"
 CK_KEY_DEEPSEEK = _PFX + "key_deepseek"
+CK_KEY_COPILOT = _PFX + "key_copilot"
 CK_OLLAMA_EP  = _PFX + "ollama_endpoint"
 CK_OLLAMA_MDL = _PFX + "ollama_model"
 CK_LLAMA_EP   = _PFX + "llama_endpoint"
@@ -205,7 +209,8 @@ else:
 # ══════════════════════════════════════════════════════════════════════════════
 
 _SECRET_KEYS = frozenset({
-    CK_KEY_OPENAI, CK_KEY_GEMINI, CK_KEY_OR, CK_KEY_ANTH, CK_KEY_LLAMA, CK_KEY_DEEPSEEK,
+    CK_KEY_OPENAI, CK_KEY_GEMINI, CK_KEY_OR, CK_KEY_ANTH, CK_KEY_LLAMA,
+    CK_KEY_DEEPSEEK, CK_KEY_COPILOT,
 })
 
 
@@ -327,6 +332,7 @@ def _load_settings() -> Dict[str, Any]:
         "openrouter": _cfg_get(CK_KEY_OR,     ""),
         "anthropic":  _cfg_get(CK_KEY_ANTH,   ""),
         "deepseek":   _cfg_get(CK_KEY_DEEPSEEK, ""),
+        "githubcopilot": _cfg_get(CK_KEY_COPILOT, ""),
     }
     current_key    = key_map.get(provider, "")
     ollama_ep      = _cfg_get(CK_OLLAMA_EP, OLLAMA_EP_DEFAULT)
@@ -339,7 +345,11 @@ def _load_settings() -> Dict[str, Any]:
         effective_model = llama_model
         current_key     = _cfg_get(CK_KEY_LLAMA, "")
     else:
-        effective_model = _cfg_get(CK_MODEL, "")
+        effective_model = _cfg_get(
+            CK_MODEL, "auto" if provider == "githubcopilot" else ""
+        )
+        if provider == "githubcopilot":
+            effective_model = _normalize_copilot_model(effective_model)
     return {
         "provider":     provider,
         "model":        effective_model,
@@ -361,8 +371,8 @@ def _load_settings() -> Dict[str, Any]:
     }
 
 def _is_configured(provider: str, api_key: str) -> bool:
-    # Local providers (Ollama, llama.cpp server) don't require an API key.
-    return provider in ("ollama", "llamaserver") or bool(api_key and api_key.strip())
+    # Local providers need no key; Copilot accepts a token or existing CLI sign-in.
+    return provider in ("ollama", "llamaserver", "githubcopilot") or bool(api_key and api_key.strip())
 
 def _save_settings_dict(data: Dict[str, Any]) -> None:
     provider  = data.get("provider", "openai")
@@ -396,6 +406,8 @@ def _save_settings_dict(data: Dict[str, Any]) -> None:
         # API key is optional for llama.cpp (only set when --api-key is used).
         _cfg_set(CK_KEY_LLAMA, api_key)
     else:
+        if provider == "githubcopilot":
+            model = _normalize_copilot_model(model)
         if model:
             _cfg_set(CK_MODEL, model)
         key_cfg = {
@@ -404,6 +416,7 @@ def _save_settings_dict(data: Dict[str, Any]) -> None:
             "openrouter": CK_KEY_OR,
             "anthropic":  CK_KEY_ANTH,
             "deepseek":   CK_KEY_DEEPSEEK,
+            "githubcopilot": CK_KEY_COPILOT,
         }
         if provider in key_cfg:
             _cfg_set(key_cfg[provider], api_key)
@@ -421,6 +434,8 @@ def _save_settings_dict(data: Dict[str, Any]) -> None:
 
 def _classify_error(exc: Exception, provider: str = "") -> str:
     """Localize guidance; preserve provider diagnostics as technical details."""
+    if isinstance(exc, _CopilotCliError):
+        return str(exc)
     if isinstance(exc, urllib.error.HTTPError):
         code = exc.code
         try:
@@ -454,7 +469,121 @@ def _classify_error(exc: Exception, provider: str = "") -> str:
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Streaming API providers
-# All providers use streaming (SSE / NDJSON) for the typewriter effect.
+# HTTP providers stream SSE / NDJSON; the Copilot CLI returns one completed answer.
+
+class _CopilotCliError(RuntimeError):
+    """A user-actionable GitHub Copilot CLI setup or execution failure."""
+
+
+def _copilot_cli_path() -> Optional[str]:
+    """Find the official Copilot CLI executable on PATH."""
+    return shutil.which("copilot")
+
+
+def _copilot_prompt(messages: List[Dict[str, str]]) -> str:
+    """Turn this assistant's chat history into one text-only CLI prompt."""
+    transcript = []
+    for message in messages:
+        role = message.get("role", "user")
+        label = "Assistant" if role == "assistant" else "User"
+        transcript.append("{}:\n{}".format(label, message.get("content", "")))
+    return (
+        "Answer as a helpful study assistant. This is a text-only chat: do not "
+        "access files, run commands, or make changes. Use the conversation history "
+        "to answer the latest user message.\n\n"
+        + "\n\n".join(transcript)
+    )
+
+
+def _copilot_error_details(
+    stderr: str, github_token: str, messages: List[Dict[str, str]]
+) -> str:
+    """Keep useful CLI diagnostics while removing credentials and study content."""
+    details = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", stderr)
+    if github_token:
+        details = details.replace(github_token, "[redacted token]")
+    details = re.sub(
+        r"\b(?:github_pat_|gh[pousr]_|gho_)[A-Za-z0-9_]+",
+        "[redacted token]",
+        details,
+        flags=re.IGNORECASE,
+    )
+    details = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [redacted token]", details)
+    for message in messages:
+        content = message.get("content", "")
+        if content:
+            details = details.replace(content, "[message omitted]")
+    details = "".join(char for char in details if char.isprintable() or char in "\r\n\t")
+    return details.strip()[:600]
+
+
+def _stream_github_copilot(
+    model: str,
+    messages: List[Dict[str, str]],
+    on_chunk: Callable[[str], None],
+    on_start: Callable[[], None],
+    github_token: str = "",
+) -> None:
+    """Run a text-only prompt through the user's authenticated Copilot CLI."""
+    cli_path = _copilot_cli_path()
+    if not cli_path:
+        raise _CopilotCliError(_(
+            "GitHub Copilot CLI was not found. Install the official CLI before using this provider."
+        ))
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", model):
+        raise _CopilotCliError(_("The selected GitHub Copilot model name is invalid."))
+
+    args = [cli_path, "--model", model, "--silent", "--no-ask-user"]
+    environment = os.environ.copy()
+    if github_token:
+        environment["COPILOT_GITHUB_TOKEN"] = github_token
+    if os.name == "nt" and cli_path.lower().endswith((".cmd", ".bat")):
+        # Windows cannot launch command shims directly. Quote the executable path;
+        # the validated model ID cannot introduce cmd.exe metacharacters.
+        command = '"{}" --model {} --silent --no-ask-user'.format(cli_path, model)
+        args = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command]
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="synapse-copilot-") as working_dir:
+            process = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=working_dir,
+                env=environment,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            try:
+                prompt = _copilot_prompt(messages)
+                stdout, stderr = process.communicate(input=prompt, timeout=180)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise _CopilotCliError(_(
+                    "GitHub Copilot timed out. Check your connection and token or CLI authentication."
+                ))
+    except FileNotFoundError:
+        raise _CopilotCliError(_(
+            "GitHub Copilot CLI could not be started. Reinstall it and try again."
+        ))
+
+    if process.returncode:
+        details = _copilot_error_details(stderr, github_token, messages)
+        if details:
+            raise _CopilotCliError(_(
+                "GitHub Copilot CLI failed (exit code {}). Details: {}"
+            ).format(process.returncode, details))
+        raise _CopilotCliError(_(
+            "GitHub Copilot CLI failed (exit code {}). Check your GitHub token or CLI authentication."
+        ).format(process.returncode))
+    response = stdout.strip()
+    if not response:
+        raise _CopilotCliError(_("GitHub Copilot returned an empty response. Try again."))
+    on_start()
+    on_chunk(response)
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _stream_openai_compat(
@@ -699,13 +828,26 @@ def _normalize_model(model: str) -> str:
     return _LEGACY_MODELS.get((model or "").strip(), model)
 
 
+def _normalize_copilot_model(model: str) -> str:
+    """Use Copilot's automatic model selection instead of the retired default."""
+    model = (model or "").strip()
+    if model in ("", "gpt-5.4"):
+        return "auto"
+    return model
+
+
 def _run_api_in_thread(settings: Dict[str, Any], messages: List[Dict]) -> None:
     """Stream API response token by token; each chunk is dispatched to the webview."""
     request_generation = _session_generation
 
     def worker() -> None:
         provider  = settings.get("provider", "?")
-        model     = _normalize_model(settings.get("model", ""))
+        raw_model = settings.get("model", "")
+        model     = (
+            _normalize_copilot_model(raw_model)
+            if provider == "githubcopilot"
+            else _normalize_model(raw_model)
+        )
         api_key   = settings.get("apiKey", "")
         ollama_ep = settings.get("ollamaEndpoint", OLLAMA_EP_DEFAULT)
         llama_ep  = settings.get("llamaEndpoint", LLAMA_EP_DEFAULT)
@@ -729,8 +871,9 @@ def _run_api_in_thread(settings: Dict[str, Any], messages: List[Dict]) -> None:
                 _js_on_main(f"appendThinking({json.dumps(chunk)});", request_generation)
 
         try:
-            # Signal JS to create the streaming bubble (hides typing indicator)
-            _js_on_main("startAIBubble();", request_generation)
+            # Keep the typing indicator visible while the non-streaming CLI runs.
+            if provider != "githubcopilot":
+                _js_on_main("startAIBubble();", request_generation)
 
             if provider == "openai":
                 _stream_openai_compat(
@@ -751,6 +894,14 @@ def _run_api_in_thread(settings: Dict[str, Any], messages: List[Dict]) -> None:
                 )
             elif provider == "gemini":
                 _stream_gemini(api_key, model, messages, on_chunk)
+            elif provider == "githubcopilot":
+                _stream_github_copilot(
+                    model,
+                    messages,
+                    on_chunk,
+                    lambda: _js_on_main("startAIBubble();", request_generation),
+                    api_key,
+                )
             elif provider == "openrouter":
                 _stream_openai_compat(
                     "https://openrouter.ai/api/v1/chat/completions",
@@ -1268,6 +1419,8 @@ _ALLOWED_URLS = {
     "https://openrouter.ai/keys",
     "https://openrouter.ai/models",
     "https://console.anthropic.com/settings/keys",
+    "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli",
+    "https://github.com/settings/personal-access-tokens/new",
     "https://ollama.com",
     "https://ollama.com/download",
 }
